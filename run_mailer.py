@@ -1,231 +1,245 @@
+import argparse
+import datetime as dt
+import glob
+import html
 import json
 import os
 import smtplib
-import sys
-import urllib.request
-from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from pathlib import Path
-from tradingview_screener import Query, col
+from typing import Any, Dict, List
 
+import pandas as pd
+import requests
+
+SCAN_URL = "https://scanner.tradingview.com/america/scan"
 REPORTS_DIR = Path("reports")
-TZ_BJ = timezone(timedelta(hours=8))
+
+COLUMNS = [
+    "name",
+    "description",
+    "exchange",
+    "close",
+    "change",
+    "market_cap_basic",
+    "SMA150",
+    "Perf.1M",
+    "Perf.3M",
+    "Perf.6M",
+    "price_52_week_high",
+]
 
 
-def tv_url(ticker: str, exchange: str = "") -> str:
-    ticker = (ticker or "").strip()
-    exchange = (exchange or "").strip()
-    if ":" in ticker:
-        return f"https://www.tradingview.com/chart/?symbol={ticker}"
-    if exchange:
-        return f"https://www.tradingview.com/chart/?symbol={exchange}:{ticker}"
-    return f"https://www.tradingview.com/chart/?symbol={ticker}"
+def env_required(key: str) -> str:
+    val = os.environ.get(key, "").strip()
+    if not val:
+        raise RuntimeError(f"Missing required environment variable: {key}")
+    return val
 
 
-def fetch_screener_df():
-    query = (
-        Query()
-        .set_markets("america")
-        .select(
-            "name",
-            "exchange",
-            "close",
-            "Perf.1M",
-            "Perf.3M",
-            "Perf.6M",
-            "SMA150",
-            "market_cap_basic",
-            "price_52_week_high",
-            "sector",
-            "industry",
-        )
-        .where(
-            col("type") == "stock",
-            col("close") > 5,
-            col("close") > col("SMA150"),
-            col("market_cap_basic") > 300_000_000,
-            col("Perf.1M") > 15,
-            col("Perf.3M") > 20,
-            col("Perf.6M") > 25,
-        )
-        .sort("Perf.1M", ascending=False)
-        .limit(200)
-    )
-    _, df = query.get_scanner_dataframe()
-    if df is None or df.empty:
+def fetch_screener_df() -> pd.DataFrame:
+    payload: Dict[str, Any] = {
+        "filter": [
+            {"left": "close", "operation": "greater", "right": 5},
+            {"left": "SMA150", "operation": "nempty"},
+            {"left": "market_cap_basic", "operation": "greater", "right": 300_000_000},
+            {"left": "Perf.1M", "operation": "greater", "right": 15},
+            {"left": "Perf.3M", "operation": "greater", "right": 20},
+            {"left": "Perf.6M", "operation": "greater", "right": 25},
+        ],
+        "options": {"lang": "en"},
+        "markets": ["america"],
+        "symbols": {"query": {"types": []}, "tickers": []},
+        "columns": COLUMNS,
+        "sort": {"sortBy": "market_cap_basic", "sortOrder": "desc"},
+        "range": [0, 300],
+    }
+
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    resp = requests.post(SCAN_URL, json=payload, headers=headers, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+
+    rows: List[Dict[str, Any]] = []
+    for item in data.get("data", []):
+        full_symbol = item.get("s", "")
+        vals = item.get("d", [])
+        if len(vals) < len(COLUMNS):
+            continue
+        row = dict(zip(COLUMNS, vals))
+        row["full_symbol"] = full_symbol
+
+        close = row.get("close")
+        sma150 = row.get("SMA150")
+        high_52w = row.get("price_52_week_high")
+        if close is None or sma150 is None or high_52w is None or high_52w <= 0:
+            continue
+        if close <= sma150:
+            continue
+
+        drawdown_pct = (high_52w - close) / high_52w * 100.0
+        if not (0.0 <= drawdown_pct <= 20.0):
+            continue
+
+        row["drawdown_52w_pct"] = round(drawdown_pct, 2)
+        row["tv_url"] = f"https://www.tradingview.com/chart/?symbol={full_symbol}"
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    if df.empty:
         return df
 
-    if "price_52_week_high" in df.columns:
-        dd = (df["price_52_week_high"] - df["close"]) / df["price_52_week_high"]
-        df = df[(dd >= 0) & (dd <= 0.20)].copy()
-    return df
+    df["market_cap_b"] = (df["market_cap_basic"] / 1e9).round(2)
+    return df.sort_values(by=["drawdown_52w_pct", "market_cap_basic"], ascending=[True, False]).reset_index(drop=True)
 
 
-def build_html(df, date_str: str) -> str:
-    if df is None or df.empty:
-        return f"<p>{date_str} 没有符合条件的股票。</p>"
+def build_daily_html(df: pd.DataFrame, run_date: str) -> str:
+    if df.empty:
+        return f"<h2>TV Momentum Daily ({run_date})</h2><p>今日无符合条件的标的。</p>"
 
-    sector_col = "sector" if "sector" in df.columns else None
-    industry_col = "industry" if "industry" in df.columns else None
-    symbol_col = "ticker" if "ticker" in df.columns else "name"
-    perf_col = "Perf.1M" if "Perf.1M" in df.columns else None
+    near_high = df[df["drawdown_52w_pct"] <= 5.0]
+    mid_pullback = df[(df["drawdown_52w_pct"] > 5.0) & (df["drawdown_52w_pct"] <= 12.0)]
+    deep_pullback = df[df["drawdown_52w_pct"] > 12.0]
 
-    grouped = defaultdict(lambda: defaultdict(list))
-    sector_counts = defaultdict(int)
-
-    for _, row in df.iterrows():
-        sector = str(row.get(sector_col) or "未分类") if sector_col else "未分类"
-        industry = str(row.get(industry_col) or "未分类") if industry_col else "未分类"
-        ticker = str(row.get(symbol_col) or "")
-        exchange = str(row.get("exchange") or "")
-        short_name = str(row.get("name") or ticker)
-
-        perf_val = row.get(perf_col) if perf_col else None
-        try:
-            perf_num = float(perf_val)
-            perf_txt = f"({perf_num:.1f}%)"
-        except (TypeError, ValueError):
-            perf_num = -9999.0
-            perf_txt = ""
-
-        url = tv_url(ticker, exchange)
-        link = f'<a href="{url}" target="_blank" style="color:#1a73e8;text-decoration:none;">{short_name}</a>{perf_txt}'
-        grouped[sector][industry].append((perf_num, link))
-        sector_counts[sector] += 1
-
-    sorted_sectors = sorted(grouped.items(), key=lambda x: sector_counts[x[0]], reverse=True)
-
-    rows_html = [
-        "<table border='1' cellspacing='0' cellpadding='6' "
-        "style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;width:100%;max-width:960px;'>",
-        "<tr style='background:#f5f5f5;text-align:left;'>"
-        "<th>板块 / 行业（股票按表现%降序，点击代码跳转）</th>"
-        "<th style='width:90px;text-align:right;'>股票数量</th>"
-        "</tr>",
-    ]
-
-    total_count = 0
-    for sector, industries in sorted_sectors:
-        s_cnt = sector_counts[sector]
-        total_count += s_cnt
-        rows_html.append(
-            f"<tr style='background:#fafafa;font-weight:bold;'>"
-            f"<td>{sector}</td><td style='text-align:right;'>{s_cnt}</td></tr>"
-        )
-        sorted_ind = sorted(industries.items(), key=lambda x: len(x[1]), reverse=True)
-        for industry, items in sorted_ind:
-            items.sort(key=lambda x: x[0], reverse=True)
-            links_html = " ".join(x[1] for x in items)
-            rows_html.append(
-                f"<tr><td style='padding-left:20px;'>↳ {industry} | {links_html}</td>"
-                f"<td style='text-align:right;'>{len(items)}</td></tr>"
+    def render_table(title: str, sub_df: pd.DataFrame) -> str:
+        trs = []
+        for _, r in sub_df.iterrows():
+            symbol = html.escape(str(r["full_symbol"]))
+            name = html.escape(str(r.get("description") or r.get("name") or ""))
+            url = html.escape(str(r["tv_url"]))
+            trs.append(
+                f"<tr>"
+                f"<td><a href='{url}' target='_blank'>{symbol}</a></td>"
+                f"<td>{name}</td>"
+                f"<td>{r['close']:.2f}</td>"
+                f"<td>{r['market_cap_b']:.2f}B</td>"
+                f"<td>{r['Perf.1M']:.1f}%</td>"
+                f"<td>{r['Perf.3M']:.1f}%</td>"
+                f"<td>{r['Perf.6M']:.1f}%</td>"
+                f"<td>-{r['drawdown_52w_pct']:.2f}%</td>"
+                f"</tr>"
             )
+        body = "".join(trs) if trs else "<tr><td colspan='8'>无</td></tr>"
+        return (
+            f"<h3>{html.escape(title)} ({len(sub_df)})</h3>"
+            "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;font-size:13px;'>"
+            "<thead><tr>"
+            "<th>Ticker</th><th>Name</th><th>Close</th><th>MktCap</th>"
+            "<th>1M</th><th>3M</th><th>6M</th><th>52W DD</th>"
+            "</tr></thead>"
+            f"<tbody>{body}</tbody></table>"
+        )
 
-    rows_html.append(
-        f"<tr style='font-weight:bold;background:#f5f5f5;'>"
-        f"<td>合计</td><td style='text-align:right;'>{total_count}</td></tr>"
-        "</table>"
+    return (
+        f"<h2>TV Momentum Daily Report - {html.escape(run_date)}</h2>"
+        f"<p>符合条件总数：<b>{len(df)}</b>（Close &gt; 5, Close &gt; SMA150, MktCap &gt; 300M, 1M/3M/6M &gt; 15/20/25%, 52W DD 0-20%）</p>"
+        + render_table("贴近 52 周高点（回撤 0–5%）", near_high)
+        + render_table("温和回调区（回撤 5–12%）", mid_pullback)
+        + render_table("深幅整理区（回撤 12–20%）", deep_pullback)
     )
-    return f"<h3>美股动量汇总 ({date_str})</h3>\n" + "\n".join(rows_html)
 
 
-def send_email(subject: str, html_body: str, plain_text: str = "请使用支持 HTML 的邮箱查看。"):
-    sender = os.environ["GMAIL_SENDER"]
-    app_pw = os.environ["GMAIL_APP_PASSWORD"]
-    receiver = os.environ["GMAIL_RECEIVER"]
+def send_email(subject: str, html_body: str) -> None:
+    sender = env_required("GMAIL_SENDER")
+    password = env_required("GMAIL_APP_PASSWORD").replace(" ", "")
+    receiver = env_required("GMAIL_RECEIVER")
 
-    msg = EmailMessage()
+    msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"] = sender
     msg["To"] = receiver
-    msg.set_content(plain_text)
-    msg.add_alternative(html_body, subtype="html")
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(sender, app_pw)
-        server.send_message(msg)
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
+        server.login(sender, password)
+        server.sendmail(sender, [receiver], msg.as_string())
 
 
-def run_daily():
-    date_str = datetime.now(TZ_BJ).strftime("%Y-%m-%d")
+def save_snapshot(df: pd.DataFrame, run_date: str) -> Path:
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = REPORTS_DIR / f"{run_date}.json"
+    records = df.to_dict(orient="records") if not df.empty else []
+    payload = {
+        "date": run_date,
+        "count": len(records),
+        "items": records,
+    }
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out_path
+
+
+def run_daily() -> None:
+    run_date = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
     df = fetch_screener_df()
-    count = 0 if df is None else len(df)
-
-    html_body = build_html(df, date_str)
-    send_email(f"TV 动量汇总 ({date_str}) - {count} 只", html_body)
-
-    REPORTS_DIR.mkdir(exist_ok=True)
-    keep_cols = [c for c in ["name", "exchange", "close", "Perf.1M", "Perf.3M", "Perf.6M", "sector", "industry"] if df is not None and c in df.columns]
-    records = df[keep_cols].head(100).to_dict(orient="records") if count > 0 else []
-    payload = {"date": date_str, "count": count, "records": records}
-    (REPORTS_DIR / f"{date_str}.json").write_text(
-        json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8"
-    )
-    print(f"Daily sent & saved {count} tickers for {date_str}.")
+    save_snapshot(df, run_date)
+    html_body = build_daily_html(df, run_date)
+    send_email(f"[TV Momentum Daily] {run_date} ({len(df)} hits)", html_body)
+    print(f"Daily completed: {len(df)} rows")
 
 
-def call_ohmygpt_claude(prompt: str) -> str:
-    api_key = os.environ["OHMYGPT_API_KEY"]
-    model = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5")
-    base_url = os.getenv("OHMYGPT_BASE_URL", "https://api.ohmygpt.com/v1").rstrip("/")
+def call_claude_weekly(snapshots_text: str) -> str:
+    api_key = env_required("OHMYGPT_API_KEY")
+    base_url = os.environ.get("OHMYGPT_BASE_URL", "https://apic1.ohmycdn.com/v1").rstrip("/")
+    model = os.environ.get("CLAUDE_MODEL", "anthropic/claude-sonnet-5-6").strip()
+
     url = f"{base_url}/chat/completions"
-
-    body = json.dumps({
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    prompt = (
+        "你是美股动量复盘助手。请基于以下近几日 TradingView 动量快照 JSON 输出周报（中文 HTML 片段）：\n"
+        "1. 统计反复上榜的核心标的与出现频次；\n"
+        "2. 总结回撤结构（贴近新高 vs 回调整理），强调防追高、看双底/窄幅整理与止损纪律；\n"
+        "3. 列出下周重点盯盘清单与反方风险提示（Bear Case）。\n\n"
+        f"{snapshots_text}"
+    )
+    payload = {
         "model": model,
         "messages": [
-            {
-                "role": "system",
-                "content": "你是严谨的美股动量与长线结构分析师，请用中文输出结构清晰、克制、可执行的周度复盘。",
-            },
+            {"role": "system", "content": "输出清晰、克制、可执行的 HTML 邮件正文，不要包 ```html 代码块。"},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.3,
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    }
+    resp = requests.post(url, json=payload, headers=headers, timeout=90)
+    resp.raise_for_status()
+    data = resp.json()
     return data["choices"][0]["message"]["content"]
 
 
-def run_weekly():
-    date_str = datetime.now(TZ_BJ).strftime("%Y-%m-%d")
-    files = sorted(REPORTS_DIR.glob("*.json"))[-5:]
-    snapshots = [json.loads(p.read_text(encoding="utf-8")) for p in files]
+def run_weekly() -> None:
+    files = sorted(glob.glob(str(REPORTS_DIR / "*.json")))[-7:]
+    if not files:
+        snapshots_text = "暂无历史快照（reports/*.json 为空）。"
+    else:
+        chunks = []
+        for f in files:
+            raw = Path(f).read_text(encoding="utf-8")
+            chunks.append(f"--- {Path(f).name} ---\n{raw[:12000]}")
+        snapshots_text = "\n\n".join(chunks)
 
-    if not snapshots:
-        raise RuntimeError("reports/ 目录下没有可用的每日快照，无法生成周报。")
+    analysis_html = call_claude_weekly(snapshots_text)
+    run_date = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+    html_body = f"<h2>TV Momentum Weekly Claude Report - {html.escape(run_date)}</h2>{analysis_html}"
+    send_email(f"[TV Momentum Weekly] {run_date}", html_body)
+    print("Weekly completed")
 
-    prompt = (
-        "以下是本周最多 5 个交易日的美股动量筛选快照（JSON）。请做一份周度分析：\n"
-        "1. 反复上榜/持续强势的板块与股票（适合长持观察池）\n"
-        "2. 本周动量轮动与强弱变化\n"
-        "3. 结合“不追急拉、等双底或窄幅整理回调、控制跳空与止损”的风险提示\n"
-        "4. 下周重点盯盘清单\n\n"
-        + json.dumps(snapshots, ensure_ascii=False, default=str)[:35000]
-    )
 
-    analysis = call_ohmygpt_claude(prompt)
-    html_body = (
-        f"<h3>美股动量周度 Claude 分析 ({date_str})</h3>"
-        f"<div style='font-family:Arial,sans-serif;line-height:1.6;white-space:pre-wrap;'>{analysis}</div>"
-    )
-    send_email(f"TV 动量周报 ({date_str})", html_body, plain_text=analysis)
-    print(f"Weekly Claude report sent for {date_str}.")
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["daily", "weekly"], default="daily")
+    args = parser.parse_args()
+
+    if args.mode == "daily":
+        run_daily()
+    else:
+        run_weekly()
 
 
 if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
-    if mode == "weekly":
-        run_weekly()
-    else:
-        run_daily()
+    main()

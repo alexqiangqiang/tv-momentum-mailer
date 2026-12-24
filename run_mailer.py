@@ -16,12 +16,58 @@ import requests
 SCAN_URL = "https://scanner.tradingview.com/america/scan"
 REPORTS_DIR = Path("reports")
 
+SECTOR_CN: Dict[str, str] = {
+    "Technology Services": "科技服务",
+    "Health Technology": "健康科技",
+    "Finance": "金融",
+    "Commercial Services": "商业服务",
+    "Electronic Technology": "电子科技",
+    "Non-Energy Minerals": "非能源矿产",
+    "Energy Minerals": "能源矿产",
+    "Consumer Non-Durables": "非耐用消费品",
+    "Industrial Services": "工业服务",
+    "Health Services": "健康服务",
+    "Consumer Durables": "耐用消费品",
+    "Communications": "通讯",
+    "Consumer Services": "消费者服务",
+    "Producer Manufacturing": "生产制造",
+    "Process Industries": "流程工业",
+    "Transportation": "交通运输",
+    "Utilities": "公用事业",
+    "Retail Trade": "零售贸易",
+    "Distribution Services": "分销服务",
+    "Miscellaneous": "其他",
+}
+
+INDUSTRY_CN: Dict[str, str] = {
+    "Packaged Software": "套装软件",
+    "Internet Software/Services": "互联网软件/服务",
+    "Data Processing Services": "数据处理服务",
+    "Information Technology Services": "IT服务",
+    "Pharmaceuticals: Major": "药品：主要",
+    "Medical Specialties": "医学专业",
+    "Biotechnology": "生物科技",
+    "Property/Casualty Insurance": "财产/财产保险",
+    "Real Estate Investment Trusts": "房地产投资信托基金",
+    "Finance/Rental/Leasing": "金融/租赁",
+    "Miscellaneous Commercial Services": "杂项商业服务",
+    "Computer Peripherals": "计算机外围设备",
+    "Apparel/Footwear": "服装/鞋类",
+    "Engineering & Construction": "工程建设",
+    "Medical/Nursing Services": "医疗/护理服务",
+    "Electronics/Appliances": "电子/电器",
+    "Wireless Communications Equipment": "无线通讯设备",
+    "Hotels/Resorts/Cruise lines": "酒店/度假村/游轮",
+}
+
 COLUMNS = [
     "name",
     "description",
     "exchange",
     "type",
     "subtype",
+    "sector",
+    "industry",
     "close",
     "change",
     "market_cap_basic",
@@ -43,6 +89,20 @@ def env_required(key: str) -> str:
     if not val:
         raise RuntimeError(f"Missing required environment variable: {key}")
     return val
+
+
+def to_cn_sector(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return "未分类"
+    return SECTOR_CN.get(s, s)
+
+
+def to_cn_industry(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return "未分类行业"
+    return INDUSTRY_CN.get(s, s)
 
 
 def fetch_screener_df() -> pd.DataFrame:
@@ -94,20 +154,23 @@ def fetch_screener_df() -> pd.DataFrame:
 
         if close is None or sma50 is None or sma150 is None or high_52w is None or high_52w <= 0:
             continue
-        # 价格 >= SMA150 且 SMA50 >= SMA150
         if close < sma150 or sma50 < sma150:
             continue
-        # 价格 × 成交量, 1月 > 600M USD
         if val_traded_1m is None or val_traded_1m <= 600_000_000:
             continue
 
-        # 52周高点高于价格 0% 到 20%
         drawdown_pct = (high_52w - close) / high_52w * 100.0
         if not (0.0 <= drawdown_pct <= 20.0):
             continue
 
+        perf_1m = row.get("Perf.1M")
+        perf_val = float(perf_1m) if perf_1m is not None else float(row.get("change") or 0.0)
+
+        row["perf_metric"] = round(perf_val, 2)
         row["drawdown_52w_pct"] = round(drawdown_pct, 2)
         row["val_traded_1m_b"] = round(val_traded_1m / 1e9, 2)
+        row["sector_cn"] = to_cn_sector(row.get("sector"))
+        row["industry_cn"] = to_cn_industry(row.get("industry"))
         row["tv_url"] = f"https://www.tradingview.com/chart/?symbol={full_symbol}"
         rows.append(row)
 
@@ -116,62 +179,64 @@ def fetch_screener_df() -> pd.DataFrame:
         return df
 
     df["market_cap_b"] = (df["market_cap_basic"] / 1e9).round(2)
-    return df.sort_values(by=["drawdown_52w_pct", "market_cap_basic"], ascending=[True, False]).reset_index(drop=True)
+    return df.sort_values(by=["perf_metric", "market_cap_basic"], ascending=[False, False]).reset_index(drop=True)
 
 
 def build_daily_html(df: pd.DataFrame, run_date: str) -> str:
     if df.empty:
         return f"<h2>TV Momentum Daily ({run_date})</h2><p>今日无符合条件的标的。</p>"
 
-    near_high = df[df["drawdown_52w_pct"] <= 5.0]
-    mid_pullback = df[(df["drawdown_52w_pct"] > 5.0) & (df["drawdown_52w_pct"] <= 12.0)]
-    deep_pullback = df[df["drawdown_52w_pct"] > 12.0]
+    sector_groups = []
+    for sector_name, s_df in df.groupby("sector_cn", sort=False):
+        sector_count = len(s_df)
+        sector_groups.append((sector_count, sector_name, s_df))
+    sector_groups.sort(key=lambda x: (-x[0], x[1]))
 
-    def render_table(title: str, sub_df: pd.DataFrame) -> str:
-        trs = []
-        for _, r in sub_df.iterrows():
-            symbol = html.escape(str(r["full_symbol"]))
-            name = html.escape(str(r.get("description") or r.get("name") or ""))
-            url = html.escape(str(r["tv_url"]))
-            rev_ttm = r.get("total_revenue_yoy_growth_ttm")
-            rev_fq = r.get("total_revenue_yoy_growth_fq")
-            fcf_m = r.get("free_cash_flow_margin_ttm")
-            trs.append(
-                f"<tr>"
-                f"<td><a href='{url}' target='_blank'>{symbol}</a></td>"
-                f"<td>{name}</td>"
-                f"<td>{r['close']:.2f}</td>"
-                f"<td>{r['market_cap_b']:.2f}B</td>"
-                f"<td>{r['val_traded_1m_b']:.2f}B</td>"
-                f"<td>{r['Perf.1M']:.1f}%</td>"
-                f"<td>{r['Perf.3M']:.1f}%</td>"
-                f"<td>{r['Perf.6M']:.1f}%</td>"
-                f"<td>-{r['drawdown_52w_pct']:.2f}%</td>"
-                f"<td>{rev_ttm:.1f}%</td>"
-                f"<td>{rev_fq:.1f}%</td>"
-                f"<td>{fcf_m:.1f}%</td>"
-                f"</tr>"
-            )
-        body = "".join(trs) if trs else "<tr><td colspan='12'>无</td></tr>"
-        return (
-            f"<h3>{html.escape(title)} ({len(sub_df)})</h3>"
-            "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;font-size:12px;'>"
-            "<thead><tr>"
-            "<th>Ticker</th><th>Name</th><th>Close</th><th>MktCap</th><th>1M Vol\$</th>"
-            "<th>1M</th><th>3M</th><th>6M</th><th>52W DD</th>"
-            "<th>Rev TTM</th><th>Rev FQ</th><th>FCF%</th>"
-            "</tr></thead>"
-            f"<tbody>{body}</tbody></table>"
+    rows_html: List[str] = []
+    for sector_count, sector_name, s_df in sector_groups:
+        rows_html.append(
+            "<tr style='background:#f2f5f9;font-weight:700;'>"
+            f"<td>{html.escape(sector_name)}</td>"
+            f"<td style='text-align:right;'>{sector_count}</td>"
+            "</tr>"
         )
 
+        industry_groups = []
+        for ind_name, i_df in s_df.groupby("industry_cn", sort=False):
+            i_sorted = i_df.sort_values(by=["perf_metric", "market_cap_basic"], ascending=[False, False])
+            industry_groups.append((len(i_sorted), float(i_sorted["perf_metric"].max()), ind_name, i_sorted))
+        industry_groups.sort(key=lambda x: (-x[0], -x[1], x[2]))
+
+        for ind_count, _, ind_name, i_df in industry_groups:
+            links: List[str] = []
+            for _, r in i_df.iterrows():
+                ticker = html.escape(str(r.get("name") or r["full_symbol"].split(":")[-1]))
+                url = html.escape(str(r["tv_url"]))
+                perf = float(r["perf_metric"])
+                links.append(f"<a href='{url}' target='_blank' style='color:#1a56db;text-decoration:none;'>{ticker}</a>({perf:.1f}%)")
+            cell_text = f"&#8627; <b>{html.escape(ind_name)}</b> | " + " ".join(links)
+            rows_html.append(
+                "<tr>"
+                f"<td style='padding-left:18px;line-height:1.6;'>{cell_text}</td>"
+                f"<td style='text-align:right;vertical-align:top;'>{ind_count}</td>"
+                "</tr>"
+            )
+
+    rows_html.append(
+        "<tr style='background:#e8eef5;font-weight:700;'>"
+        "<td>合计</td>"
+        f"<td style='text-align:right;'>{len(df)}</td>"
+        "</tr>"
+    )
+
     return (
-        f"<h2>TV Momentum Daily Report - {html.escape(run_date)}</h2>"
-        f"<p>符合条件总数：<b>{len(df)}</b>（普通股, Close≥5, Close≥SMA150, SMA50≥SMA150, "
-        f"MktCap≥300M, 1M成交额&gt;600M, 1M/3M/6M&gt;5/20/25%, 52W DD 0-20%, "
-        f"Rev TTM&gt;15%, Rev FQ&gt;0%, FCF Margin&gt;0%）</p>"
-        + render_table("贴近 52 周高点（回撤 0–5%）", near_high)
-        + render_table("温和回调区（回撤 5–12%）", mid_pullback)
-        + render_table("深幅整理区（回撤 12–20%）", deep_pullback)
+        f"<h3>TV Momentum 板块/行业汇总 - {html.escape(run_date)}</h3>"
+        "<table border='1' cellpadding='8' cellspacing='0' style='border-collapse:collapse;width:100%;max-width:960px;font-size:13px;font-family:Arial,sans-serif;'>"
+        "<thead><tr style='background:#dbe4f0;text-align:left;'>"
+        "<th>板块 / 行业（股票按1M表现%降序，点击代码跳转）</th>"
+        "<th style='width:96px;text-align:right;'>股票数量</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody></table>"
     )
 
 
@@ -225,7 +290,7 @@ def call_claude_weekly(snapshots_text: str) -> str:
     }
     prompt = (
         "你是美股动量复盘助手。请基于以下近几日 TradingView 动量快照 JSON 输出周报（中文 HTML 片段）：\n"
-        "1. 统计反复上榜的核心标的与出现频次；\n"
+        "1. 按板块与行业统计反复上榜的核心标的与出现频次；\n"
         "2. 总结回撤结构（贴近新高 vs 回调整理），结合营收增速与FCF净利率特征，强调防追高、看双底/窄幅整理与止损纪律；\n"
         "3. 列出下周重点盯盘清单与反方风险提示（Bear Case）。\n\n"
         f"{snapshots_text}"

@@ -2,14 +2,19 @@ name: Daily TV Momentum Mailer & Weekly Claude Report
 
 on:
   schedule:
-    # 北京时间 周二~周六 07:00 => UTC 周一~周五 23:00
-    - cron: "0 23 * * 1-5"
+    # 北京时间 07:00 = UTC 23:00（美股收盘后次日早晨）
+    - cron: "0 23 * * 1-5"   # 周二至周六 BJ 07:00（对应周一至周五美股日线）
+    - cron: "0 23 * * 5"     # 周六 BJ 07:00（对应周五 UTC 23:00 触发周报）
   workflow_dispatch:
     inputs:
       mode:
-        description: "运行模式: daily 或 weekly"
+        description: "Run mode: daily or weekly"
         required: true
         default: "daily"
+        type: choice
+        options:
+          - daily
+          - weekly
 
 permissions:
   contents: write
@@ -18,44 +23,41 @@ jobs:
   run:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install tradingview-screener pandas
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade pandas requests
 
-      - name: Run daily screener (scheduled Tue-Sat BJ / manual daily)
-        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'daily') }}
+      - name: Run daily screener
+        if: ${{ github.event_name == 'schedule' && github.event.schedule == '0 23 * * 1-5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'daily') }}
         env:
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GMAIL_RECEIVER: ${{ secrets.GMAIL_RECEIVER }}
-        run: python run_mailer.py daily
+        run: |
+          python run_mailer.py --mode daily
 
       - name: Commit daily snapshots
-        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'daily') }}
+        if: ${{ github.event_name == 'schedule' && github.event.schedule == '0 23 * * 1-5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'daily') }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add reports/*.json || true
-          git diff --staged --quiet || (git commit -m "chore: save daily screener snapshot" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: save daily momentum snapshot $(date -u +%F)"
+            git push
+          fi
 
-      - name: Run weekly Claude analysis (manual weekly)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'weekly' }}
-        env:
-          GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          GMAIL_RECEIVER: ${{ secrets.GMAIL_RECEIVER }}
-          OHMYGPT_API_KEY: ${{ secrets.OHMYGPT_API_KEY }}
-          OHMYGPT_BASE_URL: ${{ secrets.OHMYGPT_BASE_URL }}
-          CLAUDE_MODEL: ${{ secrets.CLAUDE_MODEL }}
-        run: python run_mailer.py weekly
-
-      - name: Run weekly Claude analysis (scheduled Saturday 07:00 BJ = Friday 23:00 UTC)
-        if: ${{ github.event_name == 'schedule' }}
+      - name: Run weekly Claude analysis
+        if: ${{ github.event_name == 'schedule' && github.event.schedule == '0 23 * * 5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'weekly') }}
         env:
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
@@ -64,6 +66,4 @@ jobs:
           OHMYGPT_BASE_URL: ${{ secrets.OHMYGPT_BASE_URL }}
           CLAUDE_MODEL: ${{ secrets.CLAUDE_MODEL }}
         run: |
-          if [ "$(date -u +%u)" -eq 5 ]; then
-            python run_mailer.py weekly
-          fi
+          python run_mailer.py --mode weekly

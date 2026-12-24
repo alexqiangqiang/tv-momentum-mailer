@@ -3,8 +3,8 @@ name: Daily TV Momentum Mailer & Weekly Claude Report
 on:
   schedule:
     # 北京时间 07:00 = UTC 23:00（美股收盘后次日早晨）
-    - cron: "0 23 * * 1-5"   # 周二至周六 BJ 07:00（对应周一至周五美股日线）
-    - cron: "0 23 * * 5"     # 周六 BJ 07:00（对应周五 UTC 23:00 触发周报）
+    - cron: "0 23 * * 1-5"    # 周二至周六 BJ 07:00（对应周一至周五美股日线）
+    - cron: "15 23 * * 5"   # 周六 BJ 07:15（错开 15 分钟，避开整点拥堵与提交冲突）
   workflow_dispatch:
     inputs:
       mode:
@@ -57,7 +57,7 @@ jobs:
           fi
 
       - name: Run weekly Claude analysis
-        if: ${{ github.event_name == 'schedule' && github.event.schedule == '0 23 * * 5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'weekly') }}
+        if: ${{ github.event_name == 'schedule' && github.event.schedule == '15 23 * * 5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'weekly') }}
         env:
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}

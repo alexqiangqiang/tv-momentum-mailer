@@ -12,7 +12,7 @@
       "industry": "Packaged Software",
       "close": 13.15,
       "change": 0.45836516424752094,
-      "market_cap_basic": 7640262959.5404,
+      "market_cap_basic": 7629295025.3464,
       "Value.Traded|1M": 4174783941.6,
       "SMA50": 9.6154,
       "SMA150": 9.192733333333335,
@@ -30,7 +30,7 @@
       "sector_cn": "科技服务",
       "industry_cn": "套装软件",
       "tv_url": "https://www.tradingview.com/chart/?symbol=NYSE:BB",
-      "market_cap_b": 7.64
+      "market_cap_b": 7.63
     },
     {
       "name": "ATEX",
@@ -222,7 +222,7 @@
       "industry": "Miscellaneous Commercial Services",
       "close": 178.48,
       "change": 1.403329356286574,
-      "market_cap_basic": 226346271587.9622,
+      "market_cap_basic": 226021341539.7452,
       "Value.Traded|1M": 57943422234.799995,
       "SMA50": 154.7954,
       "SMA150": 139.45026666666666,
@@ -240,7 +240,7 @@
       "sector_cn": "商业服务",
       "industry_cn": "杂项商业服务",
       "tv_url": "https://www.tradingview.com/chart/?symbol=NASDAQ:SHOP",
-      "market_cap_b": 226.35
+      "market_cap_b": 226.02
     },
     {
       "name": "RELY",

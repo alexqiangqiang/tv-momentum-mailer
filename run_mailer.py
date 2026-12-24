@@ -4,17 +4,19 @@ import glob
 import html
 import json
 import os
+import re
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import requests
 
 SCAN_URL = "https://scanner.tradingview.com/america/scan"
 REPORTS_DIR = Path("reports")
+BJ_TZ = dt.timezone(dt.timedelta(hours=8))
 
 SECTOR_CN: Dict[str, str] = {
     "Technology Services": "科技服务",
@@ -213,7 +215,9 @@ def build_daily_html(df: pd.DataFrame, run_date: str) -> str:
                 ticker = html.escape(str(r.get("name") or r["full_symbol"].split(":")[-1]))
                 url = html.escape(str(r["tv_url"]))
                 perf = float(r["perf_metric"])
-                links.append(f"<a href='{url}' target='_blank' style='color:#1a56db;text-decoration:none;'>{ticker}</a>({perf:.1f}%)")
+                links.append(
+                    f"<a href='{url}' target='_blank' style='color:#1a56db;text-decoration:none;'>{ticker}</a>({perf:.1f}%)"
+                )
             cell_text = f"&#8627; <b>{html.escape(ind_name)}</b> | " + " ".join(links)
             rows_html.append(
                 "<tr>"
@@ -270,7 +274,7 @@ def save_snapshot(df: pd.DataFrame, run_date: str) -> Path:
 
 
 def run_daily() -> None:
-    run_date = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+    run_date = dt.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
     df = fetch_screener_df()
     save_snapshot(df, run_date)
     html_body = build_daily_html(df, run_date)
@@ -278,65 +282,32 @@ def run_daily() -> None:
     print(f"Daily completed: {len(df)} rows")
 
 
-def call_claude_weekly(snapshots_text: str) -> str:
-    api_key = env_required("OHMYGPT_API_KEY")
-    base_url = os.environ.get("OHMYGPT_BASE_URL", "https://apic1.ohmycdn.com/v1").rstrip("/")
-    model = os.environ.get("CLAUDE_MODEL", "anthropic/claude-sonnet-5-6").strip()
-
-    url = f"{base_url}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    prompt = (
-        "你是美股动量复盘助手。请基于以下近几日 TradingView 动量快照 JSON 输出周报（中文 HTML 片段）：\n"
-        "1. 按板块与行业统计反复上榜的核心标的与出现频次；\n"
-        "2. 总结回撤结构（贴近新高 vs 回调整理），结合营收增速与FCF净利率特征，强调防追高、看双底/窄幅整理与止损纪律；\n"
-        "3. 列出下周重点盯盘清单与反方风险提示（Bear Case）。\n\n"
-        f"{snapshots_text}"
-    )
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": "输出清晰、克制、可执行的 HTML 邮件正文，不要包 ```html 代码块。"},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.3,
-    }
-    resp = requests.post(url, json=payload, headers=headers, timeout=90)
-    resp.raise_for_status()
-    data = resp.json()
-    return data["choices"][0]["message"]["content"]
+def parse_snapshot_date(path: Path, data: Dict[str, Any]) -> Optional[dt.date]:
+    raw_date = str(data.get("date") or path.stem).strip()
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})", raw_date)
+    if not match:
+        return None
+    try:
+        return dt.date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
 
 
-def run_weekly() -> None:
-    files = sorted(glob.glob(str(REPORTS_DIR / "*.json")))[-7:]
-    if not files:
-        snapshots_text = "暂无历史快照（reports/*.json 为空）。"
-    else:
-        chunks = []
-        for f in files:
-            raw = Path(f).read_text(encoding="utf-8")
-            chunks.append(f"--- {Path(f).name} ---\n{raw[:12000]}")
-        snapshots_text = "\n\n".join(chunks)
+def select_current_week_snapshots(run_date: dt.date) -> Tuple[List[Tuple[dt.date, Path, Dict[str, Any]]], str]:
+    week_start = run_date - dt.timedelta(days=run_date.weekday())  # 本周一（含）
+    all_files = sorted(glob.glob(str(REPORTS_DIR / "*.json")))
+    loaded: List[Tuple[dt.date, Path, Dict[str, Any]]] = []
 
-    analysis_html = call_claude_weekly(snapshots_text)
-    run_date = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
-    html_body = f"<h2>TV Momentum Weekly Claude Report - {html.escape(run_date)}</h2>{analysis_html}"
-    send_email(f"[TV Momentum Weekly] {run_date}", html_body)
-    print("Weekly completed")
+    for f in all_files:
+        path = Path(f)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        snap_date = parse_snapshot_date(path, data)
+        if snap_date is None:
+            continue
+        loaded.append((snap_date, path, data))
 
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["daily", "weekly"], default="daily")
-    args = parser.parse_args()
-
-    if args.mode == "daily":
-        run_daily()
-    else:
-        run_weekly()
-
-
-if __name__ == "__main__":
-    main()
+    loaded.sort(key=lambda x: x[0])
+    in_week = [entry for entry in loaded if week_start <= entry[0

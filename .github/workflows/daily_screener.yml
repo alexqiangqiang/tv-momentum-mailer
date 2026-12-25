@@ -2,9 +2,10 @@ name: Daily TV Momentum Mailer & Weekly Claude Report
 
 on:
   schedule:
-    # 北京时间 07:00 = UTC 23:00（美股收盘后次日早晨）
-    - cron: "0 23 * * 1-5"    # 周二至周六 BJ 07:00（对应周一至周五美股日线）
-    - cron: "15 23 * * 5"   # 周六 BJ 07:15（错开 15 分钟，避开整点拥堵与提交冲突）
+    # UTC 23:12 = 北京时间次日 07:12（避开整点调度拥堵）
+    - cron: "12 23 * * 1-5"
+    # UTC 23:27 = 北京时间周六 07:27（比日报晚 15 分钟，避开提交冲突）
+    - cron: "27 23 * * 5"
   workflow_dispatch:
     inputs:
       mode:
@@ -37,7 +38,7 @@ jobs:
           pip install --upgrade pandas requests
 
       - name: Run daily screener
-        if: ${{ github.event_name == 'schedule' && github.event.schedule == '0 23 * * 1-5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'daily') }}
+        if: ${{ (github.event_name == 'schedule' && github.event.schedule == '12 23 * * 1-5') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'daily') }}
         env:
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
@@ -46,7 +47,7 @@ jobs:
           python run_mailer.py --mode daily
 
       - name: Commit daily snapshots
-        if: ${{ github.event_name == 'schedule' && github.event.schedule == '0 23 * * 1-5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'daily') }}
+        if: ${{ (github.event_name == 'schedule' && github.event.schedule == '12 23 * * 1-5') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'daily') }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -57,7 +58,7 @@ jobs:
           fi
 
       - name: Run weekly Claude analysis
-        if: ${{ github.event_name == 'schedule' && github.event.schedule == '15 23 * * 5' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'weekly') }}
+        if: ${{ (github.event_name == 'schedule' && github.event.schedule == '27 23 * * 5') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'weekly') }}
         env:
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
